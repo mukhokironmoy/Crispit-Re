@@ -9,6 +9,7 @@ Crispit V1 is being developed as a Python-first modular monolith using:
 - FastAPI
 - PostgreSQL
 - SQLAlchemy
+- Alembic for version-controlled database migrations
 - Supabase (optional managed PostgreSQL and planned authentication)
 - Telegram
 - A database-backed job queue
@@ -33,6 +34,16 @@ Application code uses a `src` layout and is organised by responsibility:
 - `workers` — Background job processing.
 - `tests` — Automated tests for the application.
 - `tests/integration` — Tests that require external infrastructure such as PostgreSQL.
+
+Database setup and verification files include:
+
+- `alembic.ini` — Alembic configuration and migration directory location.
+- `alembic/` — Migration environment and revision template.
+- `alembic/versions/` — Versioned schema revisions.
+- `src/crispit/db/seed.py` — Built-in summary-mode seed command.
+- `tests/integration/test_seed.py` — Seed insertion, idempotency and preservation checks.
+- `tests/integration/test_persistence.py` — PostgreSQL round trips across all 12 models.
+- `tests/integration/test_constraints.py` — Constraint and foreign-key delete behaviour checks.
 
 ## Local Development
 
@@ -83,17 +94,17 @@ CRISPIT_APP_NAME=Crispit
 CRISPIT_APP_ENVIRONMENT=development
 CRISPIT_LOG_LEVEL=INFO
 
-CRISPIT_DATABASE_URL=postgresql+psycopg://crispit:crispit_dev_password@localhost:5432/crispit_dev
-CRISPIT_TEST_DATABASE_URL=postgresql+psycopg://crispit:crispit_test_password@localhost:5433/crispit_test
+CRISPIT_DATABASE_URL=postgresql+psycopg://USER:PASSWORD@localhost:5432/crispit_dev
+CRISPIT_TEST_DATABASE_URL=postgresql+psycopg://USER:PASSWORD@localhost:5433/crispit_test
 ```
 
-`CRISPIT_DATABASE_URL` selects the database used by the running application. By default, this is the local development PostgreSQL instance.
+`CRISPIT_DATABASE_URL` selects the active database for the application, Alembic and the seed CLI. In the local setup it targets `localhost:5432/crispit_dev`. A process environment variable takes precedence over the value in `.env`.
 
-`CRISPIT_TEST_DATABASE_URL` is used by the integration-test setup and points to an isolated local PostgreSQL test instance.
+`CRISPIT_TEST_DATABASE_URL` points to `localhost:5433/crispit_test`. The integration-test setup selects it for the test process. To run Alembic against it, use the explicit override below.
 
 An optional `CRISPIT_SUPABASE_DATABASE_URL` can also be supplied for a managed PostgreSQL connection; see [Supabase Managed PostgreSQL](#supabase-managed-postgresql-optional).
 
-The `.env` file is ignored by Git and must not be committed. The safe `.env.example` template remains version-controlled. The sample local credentials above are for the Docker development setup, not for a deployed database.
+Replace `USER` and `PASSWORD` with the credentials configured for each Compose service, or use the local defaults from `.env.example`. Git ignores `.env`. Keep private credentials in that file or a secret manager.
 
 ## Local PostgreSQL
 
@@ -134,6 +145,83 @@ docker compose ps
 
 Both services should eventually report a `healthy` status.
 
+### Initialise the development database
+
+1. Start the local PostgreSQL containers and wait for them to be healthy.
+2. Configure `.env` as described above and confirm the active database points to `localhost:5432/crispit_dev`.
+3. Activate the virtual environment and install the declared dependencies with `python -m pip install -e ".[dev]"`.
+4. Apply the schema migrations from the repository root.
+
+   ```powershell
+   python -m alembic upgrade head
+   ```
+
+5. Populate the predefined summary-mode records.
+
+   ```powershell
+   python -m crispit.db.seed
+   ```
+
+Alembic creates and versions the schema. The seed command populates the built-in records after the schema is in place.
+
+### Migrate the isolated test database
+
+From the repository root, activate the virtual environment and wait for the `postgres-test` service to be healthy. The following PowerShell commands verify the configured target, select it for Alembic and restore the previous process setting even if the migration fails.
+
+```powershell
+$previousDatabaseUrl = [Environment]::GetEnvironmentVariable("CRISPIT_DATABASE_URL", "Process")
+try {
+    $testDatabaseUrl = @'
+from sqlalchemy.engine import make_url
+from crispit.core.config import get_settings
+
+value = get_settings().test_database_url
+url = make_url(value) if value else None
+if (
+    url is None
+    or url.drivername != "postgresql+psycopg"
+    or url.host not in {"localhost", "127.0.0.1", "::1"}
+    or url.port != 5433
+    or url.database != "crispit_test"
+    or url.query
+):
+    raise SystemExit("Expected local crispit_test on port 5433.")
+print(value)
+'@ | python -
+    if ($LASTEXITCODE -ne 0 -or -not $testDatabaseUrl) {
+        throw "Could not verify the isolated PostgreSQL test target."
+    }
+    $env:CRISPIT_DATABASE_URL = $testDatabaseUrl
+    python -m alembic upgrade head
+    if ($LASTEXITCODE -ne 0) {
+        throw "The test database migration failed."
+    }
+} finally {
+    if ($null -eq $previousDatabaseUrl) {
+        Remove-Item Env:\CRISPIT_DATABASE_URL -ErrorAction SilentlyContinue
+    } else {
+        $env:CRISPIT_DATABASE_URL = $previousDatabaseUrl
+    }
+}
+```
+
+The seed test creates and rolls back its own data, so a separate seed run is unnecessary for testing.
+
+### Alembic commands
+
+Run these commands from the repository root with the virtual environment active.
+
+| Command | Purpose |
+| --- | --- |
+| `python -m alembic current` | Show the revision applied to the active database. |
+| `python -m alembic heads` | Show the latest revision or revisions in the repository. |
+| `python -m alembic history` | List the repository's migration history. |
+| `python -m alembic check` | Compare the active, migrated database with ORM metadata and detect pending autogenerated changes. |
+| `python -m alembic upgrade head` | Apply pending migrations to the active database. |
+| `python -m alembic revision --autogenerate -m "describe the change"` | Draft a revision from differences between the active schema and ORM metadata. |
+
+Review every autogenerated revision before applying it. Downgrades can delete data. Review their SQL and data impact before running them.
+
 ### Stop PostgreSQL
 
 Stop the containers without deleting their data:
@@ -158,7 +246,7 @@ Avoid using `docker compose down -v` unless the local database data is intention
 
 ## Supabase Managed PostgreSQL (Optional)
 
-Crispit can connect to a Supabase-hosted PostgreSQL database using the same SQLAlchemy and Psycopg 3 database layer used for local PostgreSQL. Supabase is optional for local development; the Docker databases remain available for development and integration testing.
+Crispit can connect to a Supabase-hosted PostgreSQL database using the same SQLAlchemy and Psycopg 3 database layer used for local PostgreSQL. Managed schema deployment and seeding are future work. The local Docker services support development and integration testing.
 
 ### Create a Supabase project and obtain its connection URI
 
@@ -241,7 +329,7 @@ New Python processes will then use the local `CRISPIT_DATABASE_URL` value in `.e
 - Verify that Git ignores `.env` with `git check-ignore .env`.
 - Keep routine integration tests pointed at the isolated local `crispit_test` database; avoid coupling them to Supabase availability.
 - Do not run destructive tests, schema experiments, or seed operations against a production database.
-- The `/health/ready` check verifies connectivity; it does not confirm that future application tables or migrations have been deployed.
+- The `/health/ready` check verifies connectivity. Use `python -m alembic current` to verify the active database's migration revision.
 
 ## Running the Application
 
@@ -362,15 +450,25 @@ The models use UUID primary keys, foreign keys, uniqueness/check constraints and
 
 `src/crispit/models/__init__.py` imports all 12 models so their tables are registered in shared `Base.metadata`.
 
-**Important:** These models currently define the intended schema in Python only. The application tables have **not yet been created** in PostgreSQL. S0.M8 will introduce Alembic migrations, seed data and database persistence tests.
+The initial Alembic revision `bfc77512b1de` creates all 12 application tables, including versioned JSONB summaries, ordered delivery-to-summary links and delivery attempts.
 
-`tests/test_models.py` verifies registration, UUID keys, foreign keys, unique/check constraints and ORM relationships. These are **metadata tests**, not database-level insert/update tests. The S0.M7 verification run completed with **18 tests passing** across the full suite, including 10 model tests.
+`tests/test_models.py` verifies registration, UUID keys, foreign keys, unique and check constraints, and ORM relationships at the metadata level. The PostgreSQL integration tests exercise the migrated schema.
+
+### Built-in summary modes
+
+| Key | Display name | Content guideline |
+| --- | --- | --- |
+| `crisp` | Crisp Summary | A maximum of 12 concise bullet points. |
+| `medium` | Medium Summary | Structured content targeting approximately 1–1.5 pages. |
+| `detailed` | Detailed Notes | Comprehensive, beginner-friendly structured notes. |
+
+Summary depth is independent of delivery format. The medium page range is an approximate content-length guideline. The seed records store prompt text for future summarisation. Re-running the seed command inserts missing built-ins and preserves existing built-in and custom records, including edited names, prompts and enabled states.
 
 ## Automated Checks
 
 ### Fast tests
 
-Run tests that do not require external infrastructure:
+Run unit tests and ORM metadata checks without PostgreSQL:
 
 ```powershell
 python -m pytest -m "not integration" -W error
@@ -387,7 +485,7 @@ docker compose up -d postgres-test
 docker compose ps
 ```
 
-Then run:
+Apply the migrations using [the isolated test database procedure](#migrate-the-isolated-test-database) before running the seed, persistence and constraint tests. Then run:
 
 ```powershell
 python -m pytest -m integration -W error
@@ -395,13 +493,17 @@ python -m pytest -m integration -W error
 
 Integration tests use `CRISPIT_TEST_DATABASE_URL` and connect to the isolated `crispit_test` PostgreSQL instance on port `5433`.
 
+Database write tests roll back their transactions, preserving existing records and leaving no committed test data. Constraint tests use savepoints to recover from expected integrity violations and verify the PostgreSQL error code and constraint name.
+
 ### Entire test suite
 
-With both PostgreSQL services running:
+With the isolated PostgreSQL test database running and migrated:
 
 ```powershell
 python -m pytest -W error
 ```
+
+The S0.M8 verification run passed **40 tests**.
 
 ### Code-quality checks
 
@@ -429,10 +531,9 @@ Check for whitespace errors in the Git diff:
 git diff --check
 ```
 
-The complete local verification sequence is:
+After starting and migrating the isolated test database, run the local verification checks:
 
 ```powershell
-docker compose up -d
 python -m pytest -W error
 python -m ruff check .
 python -m mypy src tests
@@ -445,8 +546,10 @@ git diff --check
 - **S0.M4 — Local PostgreSQL and SQLAlchemy Connection:** Completed.
 - **S0.M5 — Supabase Project and Managed-Database Connection:** Completed. Supabase remains optional for local development.
 - **S0.M6 — Identity, Mode, Source, and Video Models:** Completed (commit `7451db4`).
-- **S0.M7 — Queue, Summary, Preference, and Delivery Models:** Implemented and locally verified. Twelve ORM models are registered; 18 tests pass. Commit pending.
+- **S0.M7 — Queue, Summary, Preference, and Delivery Models:** Completed (commit `c423ed8`).
+- **S0.M8 — Initial Migration, Seed Data, and Repository Tests:** Completed. Includes Alembic migration infrastructure, initial revision `bfc77512b1de` covering 12 tables, idempotent built-in summary-mode seeding, and PostgreSQL persistence and constraint tests.
 
-**Next milestone after the S0.M7 commit:** S0.M8 — Initial Migration, Seed Data, and Repository Tests.
+### Upcoming work
 
-No application tables have been applied to PostgreSQL yet. S0.M8 will create the initial migrations.
+- CI and the foundation release gate belong to S0.M9.
+- Telegram bot implementation, job claiming and worker execution, transcript retrieval, LLM summarisation, rendering and delivery, and managed database schema deployment remain future work.

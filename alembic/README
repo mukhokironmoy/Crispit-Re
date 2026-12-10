@@ -1,0 +1,11 @@
+Run Alembic from the repository root using the Crispit Python environment.
+The initial migration, bfc77512b1de, creates the 12 application tables.
+
+Alembic uses the active CRISPIT_DATABASE_URL resolved by Crispit settings
+from the process environment or .env. The default development setup points
+to local PostgreSQL (crispit_dev on port 5432).
+
+To target the isolated test database, explicitly set CRISPIT_DATABASE_URL
+to the configured CRISPIT_TEST_DATABASE_URL for the Alembic process, as
+the integration tests do. Setting CRISPIT_SUPABASE_DATABASE_URL alone
+leaves the active database selection unchanged.
